@@ -1,0 +1,20 @@
+{
+  "name": "nvconvert",
+  "version-string": "0.1.0",
+  "builtin-baseline": "356b92879a465679ddbd3d67eb18f7aa5486ad5e",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "avfilter",
+        "avformat",
+        "nvcodec",
+        "openh264",
+        "swresample",
+        "swscale"
+      ]
+    }
+  ]
+}

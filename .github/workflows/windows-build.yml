@@ -1,0 +1,270 @@
+name: Windows build
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+    paths-ignore:
+      - ".github/workflows/**"
+      - "README.md"
+  pull_request:
+    paths-ignore:
+      - ".github/workflows/**"
+      - "README.md"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      VCPKG_ROOT: C:\vcpkg-tool
+      VCPKG_COMMIT: 356b92879a465679ddbd3d67eb18f7aa5486ad5e
+      VCPKG_DEFAULT_BINARY_CACHE: C:\vcpkg-cache
+      SDK: ${{ secrets.SDK }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache/restore@v4
+        id: vcpkg-binary-cache
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: windows-2022-vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'CMakePresets.json', 'triplets/*.cmake') }}
+          restore-keys: |
+            windows-2022-vcpkg-${{ env.VCPKG_COMMIT }}-
+
+      - uses: actions/cache/restore@v4
+        id: vcpkg-tool-cache
+        with:
+          path: C:\vcpkg-tool
+          key: windows-2022-vcpkg-tool-${{ env.VCPKG_COMMIT }}-v1
+
+      - name: Install vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          if (-not (Test-Path "$env:VCPKG_ROOT\.git")) {
+            New-Item -ItemType Directory -Force $env:VCPKG_ROOT | Out-Null
+            git -C $env:VCPKG_ROOT init
+            git -C $env:VCPKG_ROOT remote add origin https://github.com/microsoft/vcpkg.git
+          }
+          git -C $env:VCPKG_ROOT fetch --depth 1 origin $env:VCPKG_COMMIT
+          git -C $env:VCPKG_ROOT checkout --detach $env:VCPKG_COMMIT
+          if (-not (Test-Path "$env:VCPKG_ROOT\vcpkg.exe")) {
+            & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          }
+
+      - uses: actions/cache/save@v4
+        if: steps.vcpkg-tool-cache.outputs.cache-hit != 'true'
+        with:
+          path: C:\vcpkg-tool
+          key: windows-2022-vcpkg-tool-${{ env.VCPKG_COMMIT }}-v1
+
+      - uses: actions/cache/restore@v4
+        id: sdk-cache
+        if: env.SDK != ''
+        with:
+          path: VideoFX
+          key: win-2022-vfx-sdk-v1.3.1-v1
+
+      - uses: actions/setup-python@v5
+        if: env.SDK != '' && steps.sdk-cache.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Fetch NVIDIA SDK packages from Google Drive
+        if: env.SDK != '' && steps.sdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $sdkDownloadDirectory = Join-Path $env:RUNNER_TEMP "vfx-sdk-download"
+          $sdkExtractDirectory = Join-Path $env:RUNNER_TEMP "vfx-sdk-extracted"
+
+          python -m pip install --disable-pip-version-check gdown==6.5.2
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install the Google Drive downloader (exit code $LASTEXITCODE)"
+          }
+          python -m gdown --retries 3 --output $sdkDownloadDirectory $env:SDK
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download the SDK packages from Google Drive (exit code $LASTEXITCODE)"
+          }
+
+          $coreArchiveName = "VFXSDK_windows_1.3.1.0.zip"
+          $coreArchive = Get-ChildItem -Path $sdkDownloadDirectory `
+            -Filter $coreArchiveName -File -Recurse | Select-Object -First 1
+          if (-not $coreArchive) {
+            throw "VFX SDK archive not found in the SDK Drive folder: $coreArchiveName"
+          }
+          Expand-Archive -LiteralPath $coreArchive.FullName -DestinationPath $sdkExtractDirectory
+
+          $sdkCandidates = @((Get-Item $sdkExtractDirectory)) +
+            @(Get-ChildItem -Path $sdkExtractDirectory -Directory -Recurse)
+          $sdkRoot = $sdkCandidates |
+            Where-Object { Test-Path (Join-Path $_.FullName "nvvfx\include\nvVideoEffects.h") } |
+            Select-Object -First 1
+          if (-not $sdkRoot) {
+            throw "The downloaded package does not contain the VFX SDK Core headers"
+          }
+          $vfxSdkDestination = Join-Path $env:GITHUB_WORKSPACE "VideoFX"
+          New-Item -ItemType Directory -Force $vfxSdkDestination | Out-Null
+          Copy-Item -Path (Join-Path $sdkRoot.FullName "*") `
+            -Destination $vfxSdkDestination -Recurse -Force
+
+          $featureArchives = @(
+            "VSR_1.3.1.0_lib_windows.zip",
+            "VFG_1.3.0.1_lib_windows.zip",
+            "TrueHDR_1.3.1.0_lib_windows.zip",
+            "Transfer_1.3.0.1_lib_windows.zip"
+          )
+          $featureDirectory = Join-Path $vfxSdkDestination "features"
+          New-Item -ItemType Directory -Force $featureDirectory | Out-Null
+          foreach ($archiveName in $featureArchives) {
+            $packageArchive = Get-ChildItem -Path $sdkDownloadDirectory `
+              -Filter $archiveName -File -Recurse | Select-Object -First 1
+            if (-not $packageArchive) {
+              throw "VFX feature archive not found in the SDK Drive folder: $archiveName"
+            }
+            Expand-Archive -LiteralPath $packageArchive.FullName `
+              -DestinationPath $featureDirectory -Force
+          }
+
+          $runtimeDirectories = @(
+            "VideoFX\bin",
+            "VideoFX\features\nvvfxvideosuperres\bin",
+            "VideoFX\features\nvvfxvideosuperres\models",
+            "VideoFX\features\nvvfxvideoframegeneration\bin",
+            "VideoFX\features\nvvfxvideoframegeneration\models",
+            "VideoFX\features\nvvfxtruehdr\bin",
+            "VideoFX\features\nvvfxtruehdr\models"
+          )
+          foreach ($directory in $runtimeDirectories) {
+            $path = Join-Path $env:GITHUB_WORKSPACE $directory
+            if (Test-Path $path) {
+              Remove-Item -LiteralPath $path -Recurse -Force
+            }
+          }
+
+          $requiredHeaders = @(
+            "VideoFX\nvvfx\include\nvVideoEffects.h",
+            "VideoFX\features\nvvfxvideosuperres\include\nvVFXVideoSuperRes.h",
+            "VideoFX\features\nvvfxvideoframegeneration\include\nvVFXVideoFrameGeneration.h",
+            "VideoFX\features\nvvfxtruehdr\include\nvVFXTrueHDR.h"
+          )
+          foreach ($header in $requiredHeaders) {
+            if (-not (Test-Path (Join-Path $env:GITHUB_WORKSPACE $header))) {
+              throw "Required VFX SDK header is missing after extracting the Core and feature archives: $header"
+            }
+          }
+
+      - uses: actions/cache/save@v4
+        if: env.SDK != '' && steps.sdk-cache.outputs.cache-hit != 'true'
+        with:
+          path: VideoFX
+          key: win-2022-vfx-sdk-v1.3.1-v1
+
+      - name: Install CUDA Toolkit
+        if: env.SDK != ''
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.9.2'
+          method: network
+          sub-packages: '["nvcc", "cudart"]'
+          use-github-cache: true
+          use-local-cache: true
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $enableEffects = if ($env:SDK) { "ON" } else { "OFF" }
+          if ($enableEffects -eq "OFF") {
+            Write-Host "SDK secret is unavailable; building the CLI without NVIDIA effects (fork pull requests)."
+          }
+          cmake --preset windows-msvc `
+            "-DNVCONVERT_ENABLE_NVIDIA_EFFECTS=$enableEffects" `
+            -DNVCONVERT_STAGE_NVIDIA_RUNTIME=OFF
+
+      - uses: actions/cache/save@v4
+        if: steps.vcpkg-binary-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: windows-2022-vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'CMakePresets.json', 'triplets/*.cmake') }}
+
+      - name: Build
+        run: cmake --build --preset windows-msvc-release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Stage executable and runtime dependencies
+        shell: pwsh
+        run: |
+          $destination = "build\package"
+          New-Item -ItemType Directory -Force $destination | Out-Null
+          Copy-Item "build\Release\nvConvert.exe" $destination
+          Copy-Item "build\vcpkg_installed\x64-windows-release\bin\*.dll" $destination
+          Copy-Item "README.md" $destination
+          Copy-Item "LICENSE" $destination
+          $shareDirectory = "build\vcpkg_installed\x64-windows-release\share"
+          if (-not (Test-Path -LiteralPath $shareDirectory)) {
+            throw "vcpkg package license directory is missing: $shareDirectory"
+          }
+          $licenseDirectory = Join-Path $destination "licenses"
+          foreach ($package in Get-ChildItem -LiteralPath $shareDirectory -Directory) {
+            $copyrightFile = Join-Path $package.FullName "copyright"
+            if (-not (Test-Path -LiteralPath $copyrightFile -PathType Leaf)) {
+              throw "vcpkg copyright file is missing for package: $($package.Name)"
+            }
+            $packageLicenseDirectory = Join-Path $licenseDirectory $package.Name
+            New-Item -ItemType Directory -Force $packageLicenseDirectory | Out-Null
+            Copy-Item -LiteralPath $copyrightFile `
+              -Destination (Join-Path $packageLicenseDirectory "copyright")
+          }
+          Copy-Item "THIRD_PARTY_NOTICES.md" $licenseDirectory
+          $executable = Join-Path $destination "nvConvert.exe"
+          & $executable --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "nvConvert --help smoke test failed"
+          }
+          & $executable input.mp4 output.mp4 --unknown
+          $unknownEffectExitCode = $LASTEXITCODE
+          if ($unknownEffectExitCode -eq 0) {
+            throw "nvConvert accepted an unknown effect"
+          }
+          & $executable input.mp4 output.mp4 --vfg -multi 99
+          $invalidMultiplierExitCode = $LASTEXITCODE
+          if ($invalidMultiplierExitCode -eq 0) {
+            throw "nvConvert accepted an out-of-range VFG multiplier"
+          }
+          $LASTEXITCODE = 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nvConvert-windows-x64
+          path: build/package
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: nvConvert-windows-x64
+          path: package
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME
+          $archive = "nvConvert-win-x64-$version.zip"
+          Compress-Archive -Path "package\*" -DestinationPath $archive -Force
+          gh release create $version $archive `
+            --verify-tag `
+            --generate-notes `
+            --title $version
